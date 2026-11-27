@@ -14,7 +14,9 @@ import io.github.jan.supabase.realtime.broadcastFlow
 import io.github.jan.supabase.realtime.channel
 import io.github.jan.supabase.realtime.postgresChangeFlow
 import io.github.jan.supabase.realtime.realtime
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -36,10 +38,15 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.webrtc.PeerConnection
 import java.net.HttpURLConnection
 import java.net.URL
 import java.time.Instant
+import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -155,6 +162,14 @@ class CallRepository @Inject constructor(
     }
 
     private var activeSessionChannel: RealtimeChannel? = null
+    private val pushScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val pushHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
+            .build()
+    }
 
     fun currentUserId(): String? = supabase.auth.currentUserOrNull()?.id
 
@@ -285,6 +300,39 @@ class CallRepository @Inject constructor(
     suspend fun sendOffer(calleeId: String, payload: OfferBroadcastPayload) {
         val payloadJson = json.encodeToJsonElement(OfferBroadcastPayload.serializer(), payload).jsonObject
         sendOneOffBroadcast("calls:user:$calleeId", "call:offer", payloadJson)
+        triggerCallPushAsync(calleeId, payload)
+    }
+
+    private fun triggerCallPushAsync(calleeId: String, payload: OfferBroadcastPayload) {
+        val accessToken = supabase.auth.currentAccessTokenOrNull() ?: return
+        val callerName = payload.caller.displayName.ifBlank { payload.caller.username }.ifBlank { "Zapp" }
+        val bodyText = if (payload.kind == "video") "Incoming video call" else "Incoming voice call"
+        val deepUrl = payload.callLogId?.takeIf { it.isNotBlank() }?.let {
+            "/chat/${payload.conversationId}?incomingCall=$it"
+        } ?: "/chat/${payload.conversationId}"
+
+        pushScope.launch {
+            runCatching {
+                val jsonBody = buildJsonObject {
+                    put("conversationId", payload.conversationId)
+                    put("recipientIds", JsonArray(listOf(kotlinx.serialization.json.JsonPrimitive(calleeId))))
+                    put("title", callerName)
+                    put("body", bodyText)
+                    put("url", deepUrl)
+                    put("tag", "zapp-call-${payload.callId}")
+                    put("kind", "call")
+                    payload.callLogId?.takeIf { it.isNotBlank() }?.let { put("callLogId", it) }
+                }.toString()
+
+                val req = Request.Builder()
+                    .url("https://zapp.scrollloop.com/api/push/send")
+                    .header("Authorization", "Bearer $accessToken")
+                    .post(jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+
+                pushHttpClient.newCall(req).execute().close()
+            }
+        }
     }
 
     suspend fun sendCancel(calleeId: String, callId: String) {

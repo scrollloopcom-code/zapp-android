@@ -72,7 +72,7 @@ class ZappFirebaseMessagingService : FirebaseMessagingService() {
             return explicit
         }
 
-        return when (data["type"]?.lowercase()) {
+        return when ((data["type"] ?: data["kind"])?.lowercase()) {
             "call", "calls", "incoming_call" -> ZappApplication.CHANNEL_CALLS
             "announcement", "announcements", "system" -> ZappApplication.CHANNEL_ANNOUNCEMENTS
             else -> ZappApplication.CHANNEL_MESSAGES
@@ -99,16 +99,17 @@ class ZappFirebaseMessagingService : FirebaseMessagingService() {
         }
 
         val deepLinkUri = buildDeepLinkUri(data)
+        val conversationId = data["conversation_id"] ?: data["conversationId"]
         val intent = Intent(this, MainActivity::class.java).apply {
             action = if (deepLinkUri != null) Intent.ACTION_VIEW else Intent.ACTION_MAIN
             this.data = deepLinkUri
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            data["conversation_id"]?.let { putExtra(EXTRA_CONVERSATION_ID, it) }
+            conversationId?.takeIf { it.isNotBlank() }?.let { putExtra(EXTRA_CONVERSATION_ID, it) }
             data["call_id"]?.let { putExtra(EXTRA_CALL_ID, it) }
-            data["type"]?.let { putExtra(EXTRA_PUSH_TYPE, it) }
+            (data["type"] ?: data["kind"])?.let { putExtra(EXTRA_PUSH_TYPE, it) }
         }
 
-        val notificationId = (data["notification_id"] ?: data["conversation_id"] ?: title).hashCode()
+        val notificationId = (data["notification_id"] ?: conversationId ?: title).hashCode()
         val pendingIntent = PendingIntent.getActivity(
             this,
             notificationId,
@@ -150,10 +151,15 @@ class ZappFirebaseMessagingService : FirebaseMessagingService() {
     private fun buildDeepLinkUri(data: Map<String, String>): Uri? {
         val rawLink = data["deep_link"] ?: data["url"]
         if (!rawLink.isNullOrBlank()) {
-            return Uri.parse(rawLink)
+            val normalized = if (rawLink.startsWith("/")) {
+                "https://zapp.scrollloop.com$rawLink"
+            } else {
+                rawLink
+            }
+            return Uri.parse(normalized)
         }
 
-        val conversationId = data["conversation_id"]?.takeIf { it.isNotBlank() }
+        val conversationId = (data["conversation_id"] ?: data["conversationId"])?.takeIf { it.isNotBlank() }
         if (conversationId != null) {
             return Uri.parse("https://zapp.scrollloop.com/chat/$conversationId")
         }

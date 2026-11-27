@@ -262,7 +262,7 @@ class UpdateManager @Inject constructor(
     companion object {
         private const val VERSION_API_URL = "https://zapp.scrollloop.com/api/android-version"
         private const val DEFAULT_APK_URL =
-            "https://github.com/scrollloopcom-code/zapp-android/releases/latest/download/zapp.apk"
+            "https://github.com/scrollloopcom-code/zapp-releases/releases/latest/download/zapp.apk"
         private val CONFIG_KEYS = listOf(
             "min_android_version",
             "latest_android_version",

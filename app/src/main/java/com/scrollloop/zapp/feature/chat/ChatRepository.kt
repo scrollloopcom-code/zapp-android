@@ -27,8 +27,10 @@ import io.github.jan.supabase.realtime.realtime
 import io.github.jan.supabase.storage.storage
 import io.ktor.http.ContentType
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.launchIn
@@ -37,9 +39,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -100,6 +109,17 @@ class ChatRepository @Inject constructor(
     private val offlineQueueManager: OfflineQueueManager,
     @ApplicationContext private val context: Context
 ) {
+    private val pushScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val pushHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
+            .build()
+    }
+    @Volatile
+    private var cachedSenderLabel: Pair<String, String>? = null
+
     fun currentUserId(): String? = supabase.auth.currentUserOrNull()?.id
 
     fun observeCachedConversations(): Flow<List<CachedConversationEntity>> =
@@ -559,6 +579,7 @@ class ChatRepository @Inject constructor(
                     )
                 )
             )
+            triggerRemotePushAsync(conversationId = conversationId, bodyPreview = clean.take(200))
         } catch (_: Throwable) {
             offlineQueueManager.enqueue(
                 PendingOutgoingMessage(
@@ -635,6 +656,8 @@ class ChatRepository @Inject constructor(
                     )
                 )
             )
+            val preview = buildMediaPushPreview(kind, caption, fileName)
+            triggerRemotePushAsync(conversationId = conversationId, bodyPreview = preview)
         } catch (_: Throwable) {
             val offlineDir = File(context.filesDir, "offline_media").apply { mkdirs() }
             val cachedFile = File(offlineDir, "${UUID.randomUUID()}_$fileName")
@@ -692,6 +715,7 @@ class ChatRepository @Inject constructor(
                     )
                 )
             runCatching { audioFile.delete() }
+            triggerRemotePushAsync(conversationId = conversationId, bodyPreview = "🎤 Voice message")
         } catch (_: Throwable) {
             val offlineDir = File(context.filesDir, "offline_media").apply { mkdirs() }
             val cachedFile = File(offlineDir, "${UUID.randomUUID()}_$fileName")
@@ -935,7 +959,65 @@ class ChatRepository @Inject constructor(
         }
     }
 
+    private fun buildMediaPushPreview(kind: String, caption: String?, fileName: String): String {
+        val trimmedCaption = caption?.trim()?.takeIf { it.isNotEmpty() }
+        if (trimmedCaption != null) return trimmedCaption.take(200)
+        return when (kind) {
+            "image" -> "📷 Photo"
+            "video" -> "🎥 Video"
+            "audio" -> "🎤 Voice message"
+            else -> "📄 $fileName"
+        }
+    }
+
+    private fun triggerRemotePushAsync(conversationId: String, bodyPreview: String) {
+        val accessToken = supabase.auth.currentAccessTokenOrNull() ?: return
+        val uid = currentUserId() ?: return
+        val cleanBody = bodyPreview.trim().ifEmpty { "New message" }
+
+        pushScope.launch {
+            runCatching {
+                val cached = cachedSenderLabel
+                val senderTitle = if (cached != null && cached.first == uid) {
+                    cached.second
+                } else {
+                    val profile = runCatching {
+                        supabase.from("profiles")
+                            .select {
+                                filter { eq("id", uid) }
+                                limit(1)
+                            }
+                            .decodeList<Profile>()
+                            .firstOrNull()
+                    }.getOrNull()
+                    val resolved = profile?.displayName?.ifBlank { profile.username } ?: "Zapp"
+                    cachedSenderLabel = uid to resolved
+                    resolved
+                }
+
+                val payloadJson = buildJsonObject {
+                    put("conversationId", conversationId)
+                    put("title", senderTitle)
+                    put("body", cleanBody)
+                    put("url", "/chat/$conversationId")
+                    put("tag", "wa-msg-$conversationId")
+                    put("kind", "message")
+                }.toString()
+
+                val req = Request.Builder()
+                    .url(PUSH_SEND_URL)
+                    .header("Authorization", "Bearer $accessToken")
+                    .post(payloadJson.toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+
+                pushHttpClient.newCall(req).execute().close()
+            }
+        }
+    }
+
     companion object {
         private const val MAX_PINNED_CHATS = 3
+        private const val PUSH_SEND_URL = "https://zapp.scrollloop.com/api/push/send"
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
 }
